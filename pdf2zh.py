@@ -199,6 +199,20 @@ def create_parser() -> argparse.ArgumentParser:
         "--sse", action="store_true", help="Launch pdf2zh MCP server in SSE mode"
     )
 
+    parse_params.add_argument(
+        "--mcp_host",
+        type=str,
+        default="127.0.0.1",
+        help="pdf2zh MCP server SSE mode host",
+    )
+
+    parse_params.add_argument(
+        "--mcp_port",
+        type=int,
+        default=3001,
+        help="pdf2zh MCP server SSE mode port",
+    )
+
     return parser
 
 
@@ -311,7 +325,7 @@ def main(args: Optional[List[str]] = None) -> int:
             import uvicorn
 
             starlette_app = create_starlette_app(mcp._mcp_server)
-            uvicorn.run(starlette_app)
+            uvicorn.run(starlette_app, host=parsed_args.mcp_host, port=parsed_args.mcp_port)
             return 0
         mcp.run()
         return 0
