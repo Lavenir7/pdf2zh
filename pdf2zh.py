@@ -360,30 +360,6 @@ def yadt_main(parsed_args) -> int:
         except Exception:
             raise ValueError("prompt error.")
 
-    # from pdf2zh.translator import (
-    #     AzureOpenAITranslator,
-    #     GoogleTranslator,
-    #     BingTranslator,
-    #     DeepLTranslator,
-    #     DeepLXTranslator,
-    #     OllamaTranslator,
-    #     OpenAITranslator,
-    #     ZhipuTranslator,
-    #     ModelScopeTranslator,
-    #     SiliconTranslator,
-    #     GeminiTranslator,
-    #     AzureTranslator,
-    #     TencentTranslator,
-    #     DifyTranslator,
-    #     AnythingLLMTranslator,
-    #     XinferenceTranslator,
-    #     ArgosTranslator,
-    #     GrokTranslator,
-    #     GroqTranslator,
-    #     DeepseekTranslator,
-    #     OpenAIlikedTranslator,
-    #     QwenMtTranslator,
-    # )
     from pdf2zh.translator import (
         BaseTranslator,
         BingTranslator,
@@ -397,30 +373,6 @@ def yadt_main(parsed_args) -> int:
         QwenMtTranslator,
     )
 
-    # for translator in [
-    #     GoogleTranslator,
-    #     BingTranslator,
-    #     DeepLTranslator,
-    #     DeepLXTranslator,
-    #     OllamaTranslator,
-    #     XinferenceTranslator,
-    #     AzureOpenAITranslator,
-    #     OpenAITranslator,
-    #     ZhipuTranslator,
-    #     ModelScopeTranslator,
-    #     SiliconTranslator,
-    #     GeminiTranslator,
-    #     AzureTranslator,
-    #     TencentTranslator,
-    #     DifyTranslator,
-    #     AnythingLLMTranslator,
-    #     ArgosTranslator,
-    #     GrokTranslator,
-    #     GroqTranslator,
-    #     DeepseekTranslator,
-    #     OpenAIlikedTranslator,
-    #     QwenMtTranslator,
-    # ]:
     for translator in [
         BingTranslator,
         DeepseekTranslator,

@@ -18,31 +18,6 @@ from pdf2zh import __version__
 from pdf2zh.high_level import translate
 from pdf2zh.doclayout import ModelInstance
 from pdf2zh.config import ConfigManager
-# from pdf2zh.translator import (
-#     AnythingLLMTranslator,
-#     AzureOpenAITranslator,
-#     AzureTranslator,
-#     BaseTranslator,
-#     BingTranslator,
-#     DeepLTranslator,
-#     DeepLXTranslator,
-#     DifyTranslator,
-#     ArgosTranslator,
-#     GeminiTranslator,
-#     GoogleTranslator,
-#     ModelScopeTranslator,
-#     OllamaTranslator,
-#     OpenAITranslator,
-#     SiliconTranslator,
-#     TencentTranslator,
-#     XinferenceTranslator,
-#     ZhipuTranslator,
-#     GrokTranslator,
-#     GroqTranslator,
-#     DeepseekTranslator,
-#     OpenAIlikedTranslator,
-#     QwenMtTranslator,
-# )
 from pdf2zh.translator import (
     BaseTranslator,
     BingTranslator,
@@ -62,30 +37,6 @@ logger = logging.getLogger(__name__)
 
 BABELDOC_MODEL = OnnxModel.load_available()
 # The following variables associate strings with translators
-# service_map: dict[str, BaseTranslator] = {
-#     "Google": GoogleTranslator,
-#     "Bing": BingTranslator,
-#     "DeepL": DeepLTranslator,
-#     "DeepLX": DeepLXTranslator,
-#     "Ollama": OllamaTranslator,
-#     "Xinference": XinferenceTranslator,
-#     "AzureOpenAI": AzureOpenAITranslator,
-#     "OpenAI": OpenAITranslator,
-#     "Zhipu": ZhipuTranslator,
-#     "ModelScope": ModelScopeTranslator,
-#     "Silicon": SiliconTranslator,
-#     "Gemini": GeminiTranslator,
-#     "Azure": AzureTranslator,
-#     "Tencent": TencentTranslator,
-#     "Dify": DifyTranslator,
-#     "AnythingLLM": AnythingLLMTranslator,
-#     "Argos Translate": ArgosTranslator,
-#     "Grok": GrokTranslator,
-#     "Groq": GroqTranslator,
-#     "DeepSeek": DeepseekTranslator,
-#     "OpenAI-liked": OpenAIlikedTranslator,
-#     "Ali Qwen-Translation": QwenMtTranslator,
-# }
 service_map: dict[str, BaseTranslator] = {
     "Bing": BingTranslator,
     "DeepSeek": DeepseekTranslator,
@@ -126,9 +77,6 @@ flag_demo = False
 # Limit resources
 if ConfigManager.get("PDF2ZH_DEMO"):
     flag_demo = True
-    # service_map = {
-    #     "Google": GoogleTranslator,
-    # }
     service_map = {
         "Bing": BingTranslator,
     }
@@ -143,7 +91,6 @@ if ConfigManager.get("PDF2ZH_DEMO"):
 # Limit Enabled Services
 enabled_services: T.Optional[T.List[str]] = ConfigManager.get("ENABLED_SERVICES")
 if isinstance(enabled_services, list):
-    # default_services = ["Google", "Bing"]
     default_services = ["Bing", "DeepSeek"]
     enabled_services_names = [str(_).lower().strip() for _ in enabled_services]
     enabled_services = [
@@ -386,30 +333,6 @@ def babeldoc_translate_file(**kwargs):
     from babeldoc.high_level import async_translate as babeldoc_translate
     from babeldoc.translation_config import TranslationConfig as YadtConfig
 
-    # for translator in [
-    #     GoogleTranslator,
-    #     BingTranslator,
-    #     DeepLTranslator,
-    #     DeepLXTranslator,
-    #     OllamaTranslator,
-    #     XinferenceTranslator,
-    #     AzureOpenAITranslator,
-    #     OpenAITranslator,
-    #     ZhipuTranslator,
-    #     ModelScopeTranslator,
-    #     SiliconTranslator,
-    #     GeminiTranslator,
-    #     AzureTranslator,
-    #     TencentTranslator,
-    #     DifyTranslator,
-    #     AnythingLLMTranslator,
-    #     ArgosTranslator,
-    #     GrokTranslator,
-    #     GroqTranslator,
-    #     DeepseekTranslator,
-    #     OpenAIlikedTranslator,
-    #     QwenMtTranslator,
-    # ]:
     for translator in [
         BingTranslator,
         DeepseekTranslator,
