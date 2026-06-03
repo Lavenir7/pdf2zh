@@ -320,15 +320,17 @@ def main(args: Optional[List[str]] = None) -> int:
         logging.getLogger("mcp").setLevel(logging.ERROR)
         from pdf2zh.mcp_server import create_mcp_app, create_starlette_app
 
-        mcp = create_mcp_app()
         if parsed_args.sse:
             import uvicorn
 
+            mcp = create_mcp_app("sse")
             starlette_app = create_starlette_app(mcp._mcp_server)
             uvicorn.run(starlette_app, host=parsed_args.mcp_host, port=parsed_args.mcp_port)
             return 0
-        mcp.run()
-        return 0
+        else:
+            mcp = create_mcp_app()
+            mcp.run()
+            return 0
 
     print(parsed_args)
     if parsed_args.babeldoc:
