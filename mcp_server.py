@@ -10,6 +10,9 @@ import io
 import os
 import time
 import secrets
+from urllib.request import urlopen, Request as URLRequest
+from urllib.error import URLError
+from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
@@ -27,6 +30,8 @@ UPLOAD_TOKEN_EXPIRY_SECONDS = 60 * 2
 MAX_UPLOAD_SIZE_MB = 100
 _download_tokens: dict[str, dict] = {}
 DOWNLOAD_TOKEN_EXPIRY_SECONDS = 60 * 60 * 24
+
+KEEP_ONELINE_PDF = False
 
 
 def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
@@ -61,7 +66,7 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         transport = server_mode
         if transport == "stdio":
             return (
-                "Upload URL is only available in SSE or HTTP transport mode. "
+                "Upload URL is only available in SSE or HTTP transport mode.\n"
                 "The server is currently running in stdio mode."
             )
 
@@ -112,7 +117,7 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         dest.write_bytes(body)
         return JSONResponse({
             "ok": True,
-            "saved_as": str(dest),
+            "saved_as": entry["filename"],
             "size": len(body),
         })
 
@@ -140,6 +145,7 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         lang_in: str,
         lang_out: str,
         ctx: Context,
+        pdf_link: str = None,
         service: str = "deepseek",
     ) -> str:
         """
@@ -152,14 +158,17 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         The download link is valid for 24 hours by default;
         after expiration, a new link must be regenerated.
 
-        Note: You (client) must first use `get_upload_url` tool to upload the PDF file
-        before you can use this tool for translation, if you are a remote client.
+        Note: If you are a remote client and the PDF file you need to translate is
+        local to your machine, you (client) need to first use `get_upload_url` tool
+        to upload the PDF file before you can use this tool for translation.
         
         Args:
             `pdf_filename`: The file name of input pdf.
             `lang_in`: The translate from language, should be like google translate lang_code,
                        can be 'auto' if you can't determine input language.
             `lang_out`: The translate to language, should be like google translate lang_code.
+            `pdf_link`: The link of input pdf (if using an online pdf)
+                      (default None).
             `service`: The translate service
                      (default deepseek).
         """
@@ -170,11 +179,44 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         pdf_filename = Path(pdf_filename).name
         if not pdf_filename:
             raise ValueError("Invalid filename")
-
-        pdf_temp_path = UPLOAD_DIR / pdf_filename
         pdf_path = FILES_DIR_T / pdf_filename
-        pdf_temp_path.rename(pdf_path)
-        pdf_bytes = pdf_path.read_bytes()
+
+        if pdf_link:
+            pdf_link = pdf_link.strip()
+            try:
+                parsed = urlparse(pdf_link)
+                if parsed.scheme not in ("http", "https"):
+                    raise ValueError(f"Unsupported URL scheme: {parsed.scheme}")
+                req = URLRequest(
+                    pdf_link,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                        "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7",
+                        "Accept-Encoding": "identity",
+                        "Connection": "keep-alive",
+                    },
+                )
+                with urlopen(req, timeout=120) as resp:
+                    content_type = resp.headers.get("Content-Type", "")
+                    if "application/pdf" not in content_type and not pdf_link.lower().endswith(".pdf"):
+                        await ctx.log(
+                            level="warning",
+                            message=f"Unexpected Content-Type: {content_type}, proceeding anyway",
+                        )
+                    pdf_bytes = resp.read()
+                await ctx.log(level="info", message=f"Got the pdf from {pdf_link}")
+                if KEEP_ONELINE_PDF:
+                    pdf_path.write_bytes(resp.read())
+                    await ctx.log(level="info", message=f"Downloaded the pdf from {pdf_link} to {pdf_path.absolute()}")
+            except URLError as e:
+                raise RuntimeError(f"Failed to download PDF from URL: {e}") from e
+            except ValueError:
+                raise
+        else:
+            pdf_temp_path = UPLOAD_DIR / pdf_filename
+            pdf_temp_path.rename(pdf_path)
+            pdf_bytes = pdf_path.read_bytes()
 
         await ctx.log(level="info", message=f"start translate {pdf_filename} with service={service}")
         with contextlib.redirect_stdout(io.StringIO()):
