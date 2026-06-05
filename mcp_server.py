@@ -14,73 +14,44 @@ import secrets
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 from pdf2zh import translate_stream
 from pdf2zh.doclayout import ModelInstance
 
 
 FILES_DIR = Path("/home/revc/programs/pdf2zh/pdf2zh_mcp_files")
 UPLOAD_DIR = Path("/home/revc/programs/pdf2zh/pdf2zh_mcp_files/.tempfiles")
-UPLOAD_TOKEN_EXPIRY_SECONDS = 120
-MAX_UPLOAD_SIZE_MB = 100
 
 _upload_tokens: dict[str, dict] = {}
+UPLOAD_TOKEN_EXPIRY_SECONDS = 60 * 2
+MAX_UPLOAD_SIZE_MB = 100
+_download_tokens: dict[str, dict] = {}
+DOWNLOAD_TOKEN_EXPIRY_SECONDS = 60 * 60 * 24
 
 
-def get_pdf_filename(filename: str) -> str:
-    """
-    只允许普通 PDF 文件名，防止 ../../xxx 这类路径穿越攻击。
-    """
-    filename = filename.strip()
-
-    if not filename:
-        raise ValueError("文件名不能为空")
-
-    # 只取文件名，不接受路径
-    name = Path(filename).name
-
-    if name != filename:
-        raise ValueError("只能传文件名，不能传路径")
-
-    if not name.lower().endswith(".pdf"):
-        name += ".pdf"
-
-    # Windows 下比较安全的一组字符
-    if not re.fullmatch(r"[A-Za-z0-9._\-\u4e00-\u9fff ]+\.pdf", name):
-        raise ValueError("文件名包含不允许的字符")
-
-    return name
-
-
-def run_cmd(cmd, error_message: str = None) -> None:
-    if error_message:
-        error_message += '\n'
-    else:
-        error_message = ''
-    try:
-        _ = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    except subprocess.CalledProcessError as e:
-        raise ValueError(f"Error: {error_message}\n{cmd}\n错误码：{e.returncode} | 错误信息：{e.stderr}")
-
-def upload_pdf(pdf_path: Path, server_mode: str, timestamp: str) -> str:
-    pdf_name = pdf_path.name
-    pdf_path = str(pdf_path.absolute())
-    if server_mode == "stdio":
-        upload_link = pdf_path
-    elif server_mode in ("sse", "http"):
-        remote_name = "filebox"
-        remote_host = "47.113.218.185"
-        remote_dir = f"pdf/{timestamp}"
-        remote_file = f"{remote_dir}/{pdf_name}"
-
-        run_cmd(["ssh", remote_name, f"mkdir -p {remote_dir}"], error_message = "创建路径失败！") # 创建路径
-        run_cmd(["scp", pdf_path, f"{remote_name}:{remote_file}"], error_message = "上传文件失败！") # 上传文件
-
-        upload_link = f"http://{remote_host}/{remote_file}"
-    else:
-        raise ValueError(f"不支持 {server_mode} 模式，可用模式有：`stdio`, `sse`, `http`")
-
-    return upload_link
+# def get_pdf_filename(filename: str) -> str:
+#     """
+#     只允许普通 PDF 文件名，防止 ../../xxx 这类路径穿越攻击。
+#     """
+#     filename = filename.strip()
+# 
+#     if not filename:
+#         raise ValueError("文件名不能为空")
+# 
+#     # 只取文件名，不接受路径
+#     name = Path(filename).name
+# 
+#     if name != filename:
+#         raise ValueError("只能传文件名，不能传路径")
+# 
+#     if not name.lower().endswith(".pdf"):
+#         name += ".pdf"
+# 
+#     # Windows 下比较安全的一组字符
+#     if not re.fullmatch(r"[A-Za-z0-9._\-\u4e00-\u9fff ]+\.pdf", name):
+#         raise ValueError("文件名包含不允许的字符")
+# 
+#     return name
 
 
 def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
@@ -119,14 +90,14 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
                 "The server is currently running in stdio mode."
             )
 
-        sanitised = Path(filename).name
-        if not sanitised:
+        filename = Path(filename).name
+        if not filename:
             raise ValueError("Invalid filename")
 
         expiry_seconds = max(1, min(expiry_seconds, 600))
         token = secrets.token_urlsafe(32)
         _upload_tokens[token] = {
-            "filename": sanitised,
+            "filename": filename,
             "expires_at": time.time() + expiry_seconds,
         }
 
@@ -137,10 +108,10 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         upload_url = f"http://{host}:{port}/upload/{token}"
 
         return (
-            f"Upload link ready (expires in {expiry_seconds}s):\n"
-            f"  {upload_url}\n"
-            f"You can use this command to send the PDF file:\n"
-            f"  `curl -X POST --data-binary @{sanitised} {upload_url}`"
+            f"Upload link ready (expires in {expiry_seconds}s):\n\n"
+            f"    {upload_url}\n\n"
+            f"You can use this command to send the PDF file:\n\n"
+            f"    `curl -X POST --data-binary \"@{filename}\" {upload_url}`\n\n"
             f"Note: The `@` symbol should be followed by the path to the file on your (the client's) system."
         )
 
@@ -170,6 +141,24 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
             "size": len(body),
         })
 
+    @mcp.custom_route("/download/{token}", methods=["GET"])
+    async def handle_download(request: Request) -> Response:
+        token = request.path_params.get("token", "")
+        entry = _download_tokens.get(token)
+        if entry is None:
+            return JSONResponse({"error": "Invalid or expired token"}, status_code=404)
+        if time.time() > entry["expires_at"]:
+            _download_tokens.pop(token, None)
+            return JSONResponse({"error": "Token has expired"}, status_code=410)
+
+        filepath = entry["path"]
+        if not os.path.isfile(filepath):
+            _download_tokens.pop(token, None)
+            return JSONResponse({"error": "File not found"}, status_code=404)
+
+        filename = os.path.basename(filepath)
+        return FileResponse(filepath, filename=filename, media_type="application/pdf")
+
     @mcp.tool()
     async def translate_pdf(
         pdf_filename: str,
@@ -188,7 +177,11 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         FILES_DIR_T = FILES_DIR / timestamp
         FILES_DIR_T.mkdir(parents=True, exist_ok=True)
 
-        pdf_filename = get_pdf_filename(pdf_filename)
+        # pdf_filename = get_pdf_filename(pdf_filename)
+        pdf_filename = Path(pdf_filename).name
+        if not pdf_filename:
+            raise ValueError("Invalid filename")
+
         pdf_temp_path = UPLOAD_DIR / pdf_filename
         pdf_path = FILES_DIR_T / pdf_filename
         pdf_temp_path.rename(pdf_path)
@@ -214,14 +207,52 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         with open(doc_dual, "wb") as f:
             f.write(doc_dual_bytes)
 
-        doc_mono_link = upload_pdf(doc_mono, server_mode, timestamp)
-        doc_dual_link = upload_pdf(doc_dual, server_mode, timestamp)
+        if server_mode == "stdio":
+            return (
+                f"--------------"
+                f"Translate Complete\n"
+                f"    mono pdf file:\n\n"
+                f"        [ {doc_mono} ]\n\n"
+                f"    dual pdf file:\n\n"
+                f"        [ {doc_dual} ]"
+            )
 
-        return f"""------------
-    translate complete
-    mono pdf file download link: {doc_mono_link}
-    dual pdf file download link: {doc_dual_link}
-    """
+        mono_token = secrets.token_urlsafe(32)
+        dual_token = secrets.token_urlsafe(32)
+        _download_tokens[mono_token] = {
+            "path": str(doc_mono),
+            "expires_at": time.time() + DOWNLOAD_TOKEN_EXPIRY_SECONDS,
+        }
+        _download_tokens[dual_token] = {
+            "path": str(doc_dual),
+            "expires_at": time.time() + DOWNLOAD_TOKEN_EXPIRY_SECONDS,
+        }
+
+        host = ctx.fastmcp.settings.host
+        if host == "0.0.0.0":
+            host = "39.105.106.202"
+        port = ctx.fastmcp.settings.port
+        mono_url = f"http://{host}:{port}/download/{mono_token}"
+        dual_url = f"http://{host}:{port}/download/{dual_token}"
+
+#         return f"""------------
+#     Translate Complete
+#         mono pdf file download link:
+# 
+#             {mono_url}
+# 
+#         dual pdf file download link:
+# 
+#             {dual_url}
+#     """
+        return (
+            f"--------------"
+            f"Translate Complete\n"
+            f"    mono pdf file download link:\n\n"
+            f"        [ {mono_url} ]\n\n"
+            f"    dual pdf file download link:\n\n"
+            f"        [ {dual_url} ]"
+        )
 
     return mcp
 
