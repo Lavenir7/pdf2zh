@@ -29,31 +29,6 @@ _download_tokens: dict[str, dict] = {}
 DOWNLOAD_TOKEN_EXPIRY_SECONDS = 60 * 60 * 24
 
 
-# def get_pdf_filename(filename: str) -> str:
-#     """
-#     只允许普通 PDF 文件名，防止 ../../xxx 这类路径穿越攻击。
-#     """
-#     filename = filename.strip()
-# 
-#     if not filename:
-#         raise ValueError("文件名不能为空")
-# 
-#     # 只取文件名，不接受路径
-#     name = Path(filename).name
-# 
-#     if name != filename:
-#         raise ValueError("只能传文件名，不能传路径")
-# 
-#     if not name.lower().endswith(".pdf"):
-#         name += ".pdf"
-# 
-#     # Windows 下比较安全的一组字符
-#     if not re.fullmatch(r"[A-Za-z0-9._\-\u4e00-\u9fff ]+\.pdf", name):
-#         raise ValueError("文件名包含不允许的字符")
-# 
-#     return name
-
-
 def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
     mcp = FastMCP(
         "pdf2zh",
@@ -79,9 +54,9 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         tool can read the PDF file on the MCP server.
 
         Args:
-            filename: Name under which the uploaded file will be saved.
-            expiry_seconds: Seconds until the upload link expires
-                           (default 120, max 600).
+            `filename`: Name under which the uploaded file will be saved.
+            `expiry_seconds`: Seconds until the upload link expires
+                            (default 120, max 600).
         """
         transport = server_mode
         if transport == "stdio":
@@ -168,16 +143,30 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         service: str = "deepseek",
     ) -> str:
         """
-        translate given pdf. Argument `pdf_filename` is the file name of input pdf,
-        `lang_in` and `lang_out` is translate from and to language,
-        and should be like google translate lang_code.
-        `lang_in` can be `auto` if you can't determine input language.
+        Translate the PDF file uploaded by the user.
+        Generate both a translation-only version and a bilingual comparison version as outputs.
+        Each version shall be provided as an independent PDF file,
+        along with a directly downloadable link.
+
+        It is recommended that a single PDF file should not exceed 50 MB.
+        The download link is valid for 24 hours by default;
+        after expiration, a new link must be regenerated.
+
+        Note: You (client) must first use `get_upload_url` tool to upload the PDF file
+        before you can use this tool for translation, if you are a remote client.
+        
+        Args:
+            `pdf_filename`: The file name of input pdf.
+            `lang_in`: The translate from language, should be like google translate lang_code,
+                       can be 'auto' if you can't determine input language.
+            `lang_out`: The translate to language, should be like google translate lang_code.
+            `service`: The translate service
+                     (default deepseek).
         """
         timestamp = str(int(time.time()))
         FILES_DIR_T = FILES_DIR / timestamp
         FILES_DIR_T.mkdir(parents=True, exist_ok=True)
 
-        # pdf_filename = get_pdf_filename(pdf_filename)
         pdf_filename = Path(pdf_filename).name
         if not pdf_filename:
             raise ValueError("Invalid filename")
@@ -235,16 +224,6 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         mono_url = f"http://{host}:{port}/download/{mono_token}"
         dual_url = f"http://{host}:{port}/download/{dual_token}"
 
-#         return f"""------------
-#     Translate Complete
-#         mono pdf file download link:
-# 
-#             {mono_url}
-# 
-#         dual pdf file download link:
-# 
-#             {dual_url}
-#     """
         return (
             f"--------------"
             f"Translate Complete\n"
