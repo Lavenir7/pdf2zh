@@ -9,12 +9,8 @@ import contextlib
 import io
 import os
 
-from mcp.server import Server
 from mcp.server.fastmcp import FastMCP, Context
-from mcp.server.sse import SseServerTransport
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.routing import Mount, Route
+from mcp.server.transport_security import TransportSecuritySettings
 from pdf2zh import translate_stream
 from pdf2zh.doclayout import ModelInstance
 
@@ -69,10 +65,10 @@ def upload_pdf(pdf_path: Path, server_mode: str) -> str:
     pdf_path = str(pdf_path.absolute())
     if server_mode == "stdio":
         upload_link = pdf_path
-    elif server_mode == "sse":
+    elif server_mode in ("sse", "http"):
         remote_name = "filebox"
         remote_host = "47.113.218.185"
-        remote_path_str = f"filebox/{pdf_name}"
+        remote_path_str = f"pdf/{pdf_name}"
 
         scp_cmd = [
             "scp",
@@ -86,13 +82,18 @@ def upload_pdf(pdf_path: Path, server_mode: str) -> str:
 
         upload_link = f"http://{remote_host}/{remote_path_str}"
     else:
-        raise ValueError(f"不支持 {server_mode} 模式，可用模式有：`stdio`, `sse`")
+        raise ValueError(f"不支持 {server_mode} 模式，可用模式有：`stdio`, `sse`, `http`")
 
     return upload_link
 
 
 def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
-    mcp = FastMCP("pdf2zh")
+    mcp = FastMCP(
+        "pdf2zh",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=False,
+        ),
+    )
 
     @mcp.tool()
     async def translate_pdf(
@@ -148,57 +149,42 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
     return mcp
 
 
-def create_starlette_app(mcp_server: Server, *, debug: bool = False) -> Starlette:
-    sse = SseServerTransport("/messages/")
-
-    async def handle_sse(request: Request) -> None:
-        async with sse.connect_sse(request.scope, request.receive, request._send) as (
-            read_stream,
-            write_stream,
-        ):
-            await mcp_server.run(
-                read_stream, write_stream, mcp_server.create_initialization_options()
-            )
-
-    return Starlette(
-        debug=debug,
-        routes=[
-            Route("/sse", endpoint=handle_sse),
-            Mount("/messages/", app=sse.handle_post_message),
-        ],
-    )
-
-
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Run MCP SSE-based PDF2ZH server")
-
+    parser = argparse.ArgumentParser(description="Run MCP PDF2ZH server")
     parser.add_argument(
-        "--sse",
-        default=False,
-        action="store_true",
-        help="Run the server with SSE transport or STDIO",
+        "--transport",
+        type=str,
+        default="stdio",
+        choices=["stdio", "sse", "http"],
+        help="Transport protocol",
     )
     parser.add_argument(
-        "--host", type=str, default="127.0.0.1", required=False, help="Host to bind"
+        "--host", type=str, default="127.0.0.1", help="Host to bind"
     )
     parser.add_argument(
-        "--port", type=int, default=3003, required=False, help="Port to bind"
+        "--port", type=int, default=3003, help="Port to bind"
     )
 
     args = parser.parse_args()
 
-    if args.sse:
-        mcp = create_mcp_app("sse")
-    else:
-        mcp = create_mcp_app("stdio")
-    mcp_server = mcp._mcp_server
-    if args.sse and args.host and args.port:
-        import uvicorn
+    host = args.host
+    port = args.port
+    transport = args.transport
 
-        starlette_app = create_starlette_app(mcp_server, debug=True)
-        uvicorn.run(starlette_app, host=args.host, port=args.port)
+    mcp = create_mcp_app(transport)
+
+    if transport == "stdio":
+        mcp.run(transport="stdio")
+    elif transport == "sse":
+        mcp.settings.host = host
+        mcp.settings.port = port
+        mcp.run(transport="sse")
+    elif transport == "http":
+        mcp.settings.host = host
+        mcp.settings.port = port
+        mcp.run(transport="streamable-http")
     else:
-        mcp.run()
+        raise ValueError(f"不支持 {transport} 模式，可用模式有：`stdio`, `sse`, `http`")
 

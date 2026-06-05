@@ -192,25 +192,29 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     parse_params.add_argument(
-        "--mcp", action="store_true", help="Launch pdf2zh MCP server in STDIO mode"
+        "--mcp", action="store_true", help="Launch pdf2zh MCP server"
     )
 
     parse_params.add_argument(
-        "--sse", action="store_true", help="Launch pdf2zh MCP server in SSE mode"
+        "--transport",
+        type=str,
+        default="stdio",
+        choices=["stdio", "sse", "http"],
+        help="MCP transport protocol (default: `stdio` when --mcp is set)",
     )
 
     parse_params.add_argument(
-        "--mcp_host",
+        "--mcp-host",
         type=str,
         default="127.0.0.1",
-        help="pdf2zh MCP server SSE mode host",
+        help="pdf2zh MCP server host",
     )
 
     parse_params.add_argument(
-        "--mcp_port",
+        "--mcp-port",
         type=int,
         default=3001,
-        help="pdf2zh MCP server SSE mode port",
+        help="pdf2zh MCP server port",
     )
 
     return parser
@@ -318,19 +322,25 @@ def main(args: Optional[List[str]] = None) -> int:
 
     if parsed_args.mcp:
         logging.getLogger("mcp").setLevel(logging.ERROR)
-        from pdf2zh.mcp_server import create_mcp_app, create_starlette_app
+        from pdf2zh.mcp_server import create_mcp_app
 
-        if parsed_args.sse:
-            import uvicorn
+        transport = parsed_args.transport
 
-            mcp = create_mcp_app("sse")
-            starlette_app = create_starlette_app(mcp._mcp_server)
-            uvicorn.run(starlette_app, host=parsed_args.mcp_host, port=parsed_args.mcp_port)
-            return 0
+        mcp = create_mcp_app(transport)
+
+        if transport == "stdio":
+            mcp.run(transport="stdio")
+        elif transport == "sse":
+            mcp.settings.host = parsed_args.mcp_host
+            mcp.settings.port = parsed_args.mcp_port
+            mcp.run(transport="sse")
+        elif transport == "http":
+            mcp.settings.host = parsed_args.mcp_host
+            mcp.settings.port = parsed_args.mcp_port
+            mcp.run(transport="streamable-http")
         else:
-            mcp = create_mcp_app()
-            mcp.run()
-            return 0
+            raise ValueError(f"不支持 {transport} 模式，可用模式有：`stdio`, `sse`, `http`")
+        return 0
 
     print(parsed_args)
     if parsed_args.babeldoc:
