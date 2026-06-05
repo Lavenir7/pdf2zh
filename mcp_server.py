@@ -8,6 +8,7 @@ import subprocess
 import contextlib
 import io
 import os
+import time
 
 from mcp.server.fastmcp import FastMCP, Context
 from mcp.server.transport_security import TransportSecuritySettings
@@ -59,8 +60,17 @@ def decode_pdf_base64(pdf_base64: str) -> bytes:
 
     return data
 
+def run_cmd(cmd, error_message: str = None) -> None:
+    if error_message:
+        error_message += '\n'
+    else:
+        error_message = ''
+    try:
+        _ = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        raise ValueError(f"Error: {error_message}\n{cmd}\n错误码：{e.returncode} | 错误信息：{e.stderr}")
 
-def upload_pdf(pdf_path: Path, server_mode: str) -> str:
+def upload_pdf(pdf_path: Path, server_mode: str, timestamp: str) -> str:
     pdf_name = pdf_path.name
     pdf_path = str(pdf_path.absolute())
     if server_mode == "stdio":
@@ -68,19 +78,13 @@ def upload_pdf(pdf_path: Path, server_mode: str) -> str:
     elif server_mode in ("sse", "http"):
         remote_name = "filebox"
         remote_host = "47.113.218.185"
-        remote_path_str = f"pdf/{pdf_name}"
+        remote_dir = f"pdf/{timestamp}"
+        remote_file = f"{remote_dir}/{pdf_name}"
 
-        scp_cmd = [
-            "scp",
-            pdf_path,
-            f"{remote_name}:{remote_path_str}"
-        ]
-        try:
-            _ = subprocess.run(scp_cmd, check=True, capture_output=True, text=True)
-        except subprocess.CalledProcessError as e:
-            raise ValueError(f"上传失败！错误码：{e.returncode} | 错误信息：{e.stderr}")
+        run_cmd(["ssh", remote_name, f"mkdir -p {remote_dir}"], error_message = "创建路径失败！") # 创建路径
+        run_cmd(["scp", pdf_path, f"{remote_name}:{remote_file}"], error_message = "上传文件失败！") # 上传文件
 
-        upload_link = f"http://{remote_host}/{remote_path_str}"
+        upload_link = f"http://{remote_host}/{remote_file}"
     else:
         raise ValueError(f"不支持 {server_mode} 模式，可用模式有：`stdio`, `sse`, `http`")
 
@@ -110,10 +114,12 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         translate from and to language, and should be like google translate lang_code.
         `lang_in` can be `auto` if you can't determine input language.
         """
-        FILES_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = str(int(time.time()))
+        FILES_DIR_T = FILES_DIR / timestamp
+        FILES_DIR_T.mkdir(parents=True, exist_ok=True)
 
         pdf_filename = safe_pdf_filename(pdf_filename)
-        pdf_path = FILES_DIR / pdf_filename
+        pdf_path = FILES_DIR_T / pdf_filename
         pdf_bytes = decode_pdf_base64(pdf_base64)
         pdf_path.write_bytes(pdf_bytes)
 
@@ -137,8 +143,8 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         with open(doc_dual, "wb") as f:
             f.write(doc_dual_bytes)
 
-        doc_mono_link = upload_pdf(doc_mono, server_mode)
-        doc_dual_link = upload_pdf(doc_dual, server_mode)
+        doc_mono_link = upload_pdf(doc_mono, server_mode, timestamp)
+        doc_dual_link = upload_pdf(doc_dual, server_mode, timestamp)
 
         return f"""------------
     translate complete
