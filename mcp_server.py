@@ -13,7 +13,6 @@ import time
 import traceback
 from pathlib import Path
 from urllib.request import urlopen, Request as URLRequest
-from urllib.error import URLError
 from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP, Context
@@ -39,8 +38,10 @@ MAX_UPLOAD_SIZE_MB = 100
 
 _download_tokens: dict[str, dict] = {}
 DOWNLOAD_TOKEN_EXPIRY_SECONDS = 60 * 60 * 24
+# Refresh links when they are within this many seconds of expiring.
+LINK_REFRESH_MARGIN_SECONDS = 60 * 60
 
-# How long finished job artefacts (and their files) are kept on the server.
+# How long job artefacts (all versions) are kept on the server.
 JOB_RETENTION_SECONDS = 60 * 60 * 24 * 7
 
 # Translations are heavy; run them one at a time. Keeping this at 1 also makes
@@ -49,16 +50,45 @@ MAX_CONCURRENT_JOBS = 1
 
 # job_id -> job record (also persisted to JOBS_DIR/<job_id>/job.json)
 _jobs: dict[str, dict] = {}
-# job_id -> running asyncio.Task, kept so tasks are not garbage collected
+# run_id -> running asyncio.Task, kept so tasks are not garbage collected
 _job_tasks: dict[str, asyncio.Task] = {}
 _jobs_loaded = False
 
 
 # --------------------------------------------------------------------------- #
-# Job persistence / bookkeeping
+# Job model
+#
+# A job (deterministic per input + params) owns a list of *runs*. Each run is
+# one translation attempt with its own version number and its own output files
+# (`<name>-v<N>-mono.pdf` / `<name>-v<N>-dual.pdf`). Successful runs keep their
+# files and download tokens forever (until the job is deleted / expires), so a
+# re-run never invalidates previously handed out links.
 # --------------------------------------------------------------------------- #
 def _job_dir(job_id: str) -> Path:
     return JOBS_DIR / job_id
+
+
+def _runs(job: dict) -> list[dict]:
+    return job.setdefault("runs", [])
+
+
+def _latest_run(job: dict) -> dict | None:
+    runs = job.get("runs") or []
+    return runs[-1] if runs else None
+
+
+def _latest_success(job: dict) -> dict | None:
+    for run in reversed(job.get("runs") or []):
+        if run.get("status") == "succeeded" and run.get("outputs"):
+            return run
+    return None
+
+
+def _find_version(job: dict, version: int) -> dict | None:
+    for run in job.get("runs") or []:
+        if run.get("version") == version:
+            return run
+    return None
 
 
 def _persist_job(job: dict) -> None:
@@ -74,6 +104,74 @@ def _persist_job(job: dict) -> None:
 
 def _register_download_token(token: str, path: str, expires_at: float) -> None:
     _download_tokens[token] = {"path": path, "expires_at": expires_at}
+
+
+def _drop_run_tokens(run: dict) -> None:
+    for out in (run.get("outputs") or {}).values():
+        if out and out.get("token"):
+            _download_tokens.pop(out["token"], None)
+
+
+def _drop_job_tokens(job: dict) -> None:
+    for run in job.get("runs") or []:
+        _drop_run_tokens(run)
+
+
+def _refresh_links(job: dict) -> bool:
+    """Revive tokens whose link expired while the file is still on disk.
+
+    Old links keep working (same token) and get a fresh expiry, so a long-lived
+    job never "loses" a link just because 24h passed, as long as its files are
+    still retained.
+    """
+    now = time.time()
+    changed = False
+    for run in job.get("runs") or []:
+        for out in (run.get("outputs") or {}).values():
+            if not out:
+                continue
+            path = out.get("path")
+            if not path or not os.path.isfile(path):
+                continue
+            expires_at = out.get("expires_at", 0)
+            if expires_at > now + LINK_REFRESH_MARGIN_SECONDS:
+                continue
+            token = out.get("token") or secrets.token_urlsafe(32)
+            new_expiry = now + DOWNLOAD_TOKEN_EXPIRY_SECONDS
+            out["token"] = token
+            out["expires_at"] = new_expiry
+            _register_download_token(token, path, new_expiry)
+            changed = True
+    return changed
+
+
+# --------------------------------------------------------------------------- #
+# Persistence / migration / cleanup
+# --------------------------------------------------------------------------- #
+def _migrate_job(job: dict) -> None:
+    """Upgrade job records written by older versions of this server."""
+    if "runs" not in job:
+        runs: list[dict] = []
+        outputs = job.pop("outputs", {}) or {}
+        if job.get("status") == "succeeded" and outputs:
+            runs.append(
+                {
+                    "run_id": secrets.token_urlsafe(8),
+                    "version": 1,
+                    "status": "succeeded",
+                    "started_at": job.get("created_at", time.time()),
+                    "finished_at": job.get("updated_at", time.time()),
+                    "error": None,
+                    "outputs": outputs,
+                }
+            )
+            job["next_version"] = 2
+        else:
+            job["next_version"] = 1
+        job["runs"] = runs
+    job.setdefault("next_version", (max((r.get("version", 0) for r in job["runs"]), default=0) + 1))
+    if job.get("source") == "upload":
+        job.setdefault("source_upload", job.get("pdf_filename"))
 
 
 def _load_jobs() -> None:
@@ -93,59 +191,99 @@ def _load_jobs() -> None:
             logger.warning("Could not load job file %s", job_file)
             continue
 
-        # A queued/running job cannot survive a restart, mark it interrupted.
-        if job.get("status") in ("queued", "running"):
+        _migrate_job(job)
+
+        # A queued/running run cannot survive a restart, mark it interrupted.
+        for run in job.get("runs") or []:
+            if run.get("status") in ("queued", "running"):
+                run["status"] = "failed"
+                run["error"] = "Interrupted by server restart; please re-run."
+                run["finished_at"] = time.time()
+        latest = _latest_run(job)
+        if latest and latest.get("status") == "failed":
             job["status"] = "failed"
-            job["error"] = "Interrupted by server restart; please submit again."
-            _persist_job(job)
+            job["error"] = latest.get("error")
+        _persist_job(job)
 
         _jobs[job["job_id"]] = job
 
-        # Restore download tokens for finished jobs whose files still exist.
-        outputs = job.get("outputs") or {}
-        for out in outputs.values():
-            if not out:
-                continue
-            if out.get("expires_at", 0) > time.time() and os.path.isfile(
-                out.get("path", "")
-            ):
-                _register_download_token(out["token"], out["path"], out["expires_at"])
+        # Restore download tokens for every version whose files still exist.
+        for run in job.get("runs") or []:
+            for out in (run.get("outputs") or {}).values():
+                if not out:
+                    continue
+                if out.get("expires_at", 0) > time.time() and os.path.isfile(
+                    out.get("path", "")
+                ):
+                    _register_download_token(
+                        out["token"], out["path"], out["expires_at"]
+                    )
 
 
 def _cleanup_old_files() -> None:
-    """Best-effort removal of stale job directories and upload temp files."""
+    """Best-effort removal of stale job directories, tokens and uploads."""
     now = time.time()
+
+    # Expired download tokens.
+    for token, entry in list(_download_tokens.items()):
+        if entry.get("expires_at", 0) <= now:
+            _download_tokens.pop(token, None)
 
     if JOBS_DIR.is_dir():
         for directory in JOBS_DIR.iterdir():
             if not directory.is_dir():
                 continue
             try:
-                if now - directory.stat().st_mtime > JOB_RETENTION_SECONDS:
-                    job_file = directory / "job.json"
-                    status = None
-                    if job_file.is_file():
-                        try:
-                            status = json.loads(
-                                job_file.read_text(encoding="utf-8")
-                            ).get("status")
-                        except (OSError, ValueError):
-                            status = None
-                    # Only remove jobs that are done (never a running one).
-                    if status in ("succeeded", "failed", None):
+                job_file = directory / "job.json"
+                job = None
+                if job_file.is_file():
+                    try:
+                        job = json.loads(job_file.read_text(encoding="utf-8"))
+                        _migrate_job(job)
+                    except (OSError, ValueError):
+                        job = None
+
+                if job is None:
+                    # Unknown/orphan directory: fall back to file mtime.
+                    if now - directory.stat().st_mtime > JOB_RETENTION_SECONDS:
                         shutil.rmtree(directory, ignore_errors=True)
                         _jobs.pop(directory.name, None)
+                    continue
+
+                latest = _latest_run(job)
+                # Never remove a job with a queued/running run.
+                if latest and latest.get("status") in ("queued", "running"):
+                    continue
+
+                # Retention is based on when the last run finished, not on file
+                # mtime, so link rejuvenation does not keep stale jobs forever.
+                moments = [
+                    run.get("finished_at") or run.get("started_at") or 0
+                    for run in job.get("runs") or []
+                ]
+                last_activity = max(moments, default=job.get("created_at", 0))
+                if now - last_activity > JOB_RETENTION_SECONDS:
+                    _drop_job_tokens(job)
+                    shutil.rmtree(directory, ignore_errors=True)
+                    _jobs.pop(directory.name, None)
             except OSError:
                 pass
 
-    # Uploaded files are only consumed by copying; drop ones older than a day.
-    if UPLOAD_DIR.is_dir():
-        for f in UPLOAD_DIR.iterdir():
-            try:
-                if f.is_file() and now - f.stat().st_mtime > 60 * 60 * 24:
-                    f.unlink()
-            except OSError:
-                pass
+
+def _cleanup_uploads(older_than_seconds: float) -> list[str]:
+    """Delete upload temp files older than the given age. Returns names."""
+    removed: list[str] = []
+    if not UPLOAD_DIR.is_dir():
+        return removed
+    now = time.time()
+    for f in UPLOAD_DIR.iterdir():
+        try:
+            if f.is_file() and now - f.stat().st_mtime > older_than_seconds:
+                f.unlink()
+                removed.append(f.name)
+        except OSError:
+            pass
+    return removed
 
 
 def _hash_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -184,6 +322,14 @@ def _download_pdf(url: str) -> bytes:
         return resp.read()
 
 
+def _jobs_using_upload(filename: str) -> list[dict]:
+    return [
+        job
+        for job in _jobs.values()
+        if job.get("source") == "upload" and job.get("source_upload") == filename
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # URL helpers
 # --------------------------------------------------------------------------- #
@@ -219,43 +365,95 @@ def _format_duration(seconds: float) -> str:
     return f"{hours}h{minutes:02d}m"
 
 
-def _format_job_result(job: dict, base_url: str | None = None) -> str:
-    status = job.get("status", "unknown")
+def _run_downloads(run: dict, base_url: str | None) -> list[str]:
+    labels = {"mono": "translation-only pdf", "dual": "bilingual pdf"}
+    lines = []
+    for kind in ("mono", "dual"):
+        out = (run.get("outputs") or {}).get(kind)
+        if not out:
+            continue
+        target = (
+            f"{base_url}/download/{out['token']}" if base_url else out["path"]
+        )
+        lines.append(f"  {labels[kind]}: {target}")
+    return lines
+
+
+def _format_job_result(
+    job: dict,
+    base_url: str | None = None,
+    version: int | None = None,
+    include_history: bool = True,
+) -> str:
+    runs = job.get("runs") or []
+    latest = _latest_run(job)
+    status = latest["status"] if latest else "unknown"
+
     lines = [
         "=========== pdf2zh translation job ===========",
         f"job_id : {job['job_id']}",
-        f"status : {status}",
+        f"status : {status}" + (f" (run v{latest['version']})" if latest else ""),
         f"file   : {job.get('pdf_filename')}",
         f"lang   : {job.get('lang_in')} -> {job.get('lang_out')}",
         f"service: {job.get('service')}",
     ]
 
-    if status == "succeeded":
-        outputs = job.get("outputs") or {}
-        lines.append("result :")
-        labels = {"mono": "translation-only pdf", "dual": "bilingual pdf"}
-        for kind in ("mono", "dual"):
-            out = outputs.get(kind)
-            if not out:
-                continue
-            target = (
-                f"{base_url}/download/{out['token']}" if base_url else out["path"]
+    if latest and latest.get("status") == "running":
+        lines.append(
+            f"elapsed: {_format_duration(time.time() - latest.get('started_at', time.time()))}"
+        )
+
+    # Pick which run to show as "the result".
+    if version is not None:
+        result_run = _find_version(job, version)
+        if result_run is None:
+            lines.append(f"result : no such version v{version}.")
+            return "\n".join(lines)
+    else:
+        result_run = _latest_success(job)
+
+    # Explain when the newest run is not the one providing the links.
+    if result_run is not None and latest is not None and latest is not result_run:
+        if latest.get("status") in ("queued", "running"):
+            lines.append(
+                f"note   : run v{latest['version']} is still in progress; links "
+                f"below are from the previous successful version "
+                f"v{result_run['version']} and remain valid."
             )
-            lines.append(f"  {labels[kind]}: {target}")
-        expires_at = (outputs.get("mono") or {}).get("expires_at")
+        elif latest.get("status") == "failed":
+            lines.append(
+                f"note   : run v{latest['version']} failed ({latest.get('error')}); "
+                f"links below are from the previous successful version "
+                f"v{result_run['version']} and remain valid."
+            )
+
+    if result_run is not None and result_run.get("outputs"):
+        lines.append(f"result (v{result_run['version']}):")
+        lines.extend(_run_downloads(result_run, base_url))
+        expires_at = (result_run.get("outputs", {}).get("mono") or {}).get(
+            "expires_at"
+        )
         if expires_at:
             lines.append(
                 f"  link expires in: {_format_duration(expires_at - time.time())}"
             )
     elif status in ("queued", "running"):
-        elapsed = time.time() - job.get("created_at", time.time())
-        lines.append(f"elapsed: {_format_duration(elapsed)}")
         lines.append(
             "result : not ready yet. Call `get_translation_status` with this "
             "job_id (optionally with wait_seconds) to retrieve it later."
         )
     elif status == "failed":
         lines.append(f"error  : {job.get('error')}")
+
+    if include_history and len(runs) > 1:
+        lines.append("history (all retained versions):")
+        for run in runs:
+            if run.get("status") == "succeeded" and run.get("outputs"):
+                lines.append(f"  v{run['version']} (succeeded):")
+                lines.extend("  " + line for line in _run_downloads(run, base_url))
+            else:
+                note = run.get("error") or run.get("status")
+                lines.append(f"  v{run['version']} ({run.get('status')}): {note}")
 
     return "\n".join(lines)
 
@@ -265,19 +463,45 @@ def _format_job_list(jobs: list[dict]) -> str:
         return "No translation jobs found."
     lines = ["=========== recent pdf2zh jobs ==========="]
     for job in jobs:
+        latest = _latest_run(job)
+        n_success = sum(
+            1 for r in job.get("runs") or [] if r.get("status") == "succeeded"
+        )
         lines.append(
             f"- {job['job_id']}  [{job.get('status')}]  "
             f"{job.get('pdf_filename')} ({job.get('lang_in')} -> "
-            f"{job.get('lang_out')}, {job.get('service')})"
+            f"{job.get('lang_out')}, {job.get('service')})  "
+            f"versions={n_success}"
+            + (f"  latest=v{latest['version']}" if latest else "")
         )
     lines.append("")
     lines.append("Use `get_translation_status <job_id>` for details and links.")
     return "\n".join(lines)
 
 
+def _run_to_json(run: dict, base_url: str | None) -> dict:
+    outputs = run.get("outputs") or {}
+    return {
+        "version": run.get("version"),
+        "status": run.get("status"),
+        "error": run.get("error"),
+        "started_at": run.get("started_at"),
+        "finished_at": run.get("finished_at"),
+        "downloads": {
+            kind: (
+                f"{base_url}/download/{out['token']}" if base_url else out["path"]
+            )
+            for kind, out in outputs.items()
+            if out
+        },
+        "expires_at": (outputs.get("mono") or {}).get("expires_at"),
+    }
+
+
 def _job_to_json(job: dict, base_url: str | None = None) -> dict:
-    """Machine readable view, used by the HTTP /status route."""
-    outputs = job.get("outputs") or {}
+    """Machine readable view, used by the HTTP routes."""
+    latest = _latest_run(job)
+    success = _latest_success(job)
     return {
         "job_id": job["job_id"],
         "status": job.get("status"),
@@ -288,15 +512,35 @@ def _job_to_json(job: dict, base_url: str | None = None) -> dict:
         "error": job.get("error"),
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
-        "downloads": {
-            kind: (
-                f"{base_url}/download/{out['token']}" if base_url else out["path"]
-            )
-            for kind, out in outputs.items()
-            if out
-        },
-        "expires_at": (outputs.get("mono") or {}).get("expires_at"),
+        "source": job.get("source"),
+        "source_upload": job.get("source_upload"),
+        "in_progress": bool(latest and latest.get("status") in ("queued", "running")),
+        "latest_version": latest.get("version") if latest else None,
+        # Downloads always point at the newest *successful* run, so a failed or
+        # in-progress re-run never makes the job appear result-less.
+        "result_version": success.get("version") if success else None,
+        "downloads": _run_to_json(success, base_url)["downloads"] if success else {},
+        "versions": [_run_to_json(run, base_url) for run in job.get("runs") or []],
     }
+
+
+def _format_uploads() -> str:
+    if not UPLOAD_DIR.is_dir():
+        return "No uploaded files."
+    files = [f for f in UPLOAD_DIR.iterdir() if f.is_file()]
+    if not files:
+        return "No uploaded files."
+    now = time.time()
+    lines = ["=========== uploaded files ==========="]
+    for f in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True):
+        stat = f.stat()
+        users = ", ".join(j["job_id"] for j in _jobs_using_upload(f.name))
+        lines.append(
+            f"- {f.name}  {stat.st_size / 1024 / 1024:.2f} MB  "
+            f"age={_format_duration(now - stat.st_mtime)}"
+            + (f"  used_by=[{users}]" if users else "")
+        )
+    return "\n".join(lines)
 
 
 def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
@@ -316,9 +560,17 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
     # ------------------------------------------------------------------ #
     # Background worker
     # ------------------------------------------------------------------ #
-    async def _run_translation_job(job_id: str) -> None:
-        job = _jobs[job_id]
+    async def _run_translation_job(job_id: str, run_id: str) -> None:
+        job = _jobs.get(job_id)
+        if job is None:
+            return
+        run = next((r for r in job.get("runs") or [] if r["run_id"] == run_id), None)
+        if run is None:
+            return
+
         async with job_semaphore:
+            run["status"] = "running"
+            run["started_at"] = time.time()
             job["status"] = "running"
             _persist_job(job)
             try:
@@ -347,10 +599,13 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
 
                 doc_mono_bytes, doc_dual_bytes = await asyncio.to_thread(_run)
 
+                # Versioned file names: a new run never overwrites old outputs.
                 out_dir = Path(job["job_dir"])
+                out_dir.mkdir(parents=True, exist_ok=True)
                 base = os.path.splitext(job["pdf_filename"])[0]
-                mono_path = out_dir / f"{base}-mono.pdf"
-                dual_path = out_dir / f"{base}-dual.pdf"
+                version = run["version"]
+                mono_path = out_dir / f"{base}-v{version}-mono.pdf"
+                dual_path = out_dir / f"{base}-v{version}-dual.pdf"
                 mono_path.write_bytes(doc_mono_bytes)
                 dual_path.write_bytes(doc_dual_bytes)
 
@@ -360,7 +615,7 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
                 _register_download_token(mono_token, str(mono_path), expires_at)
                 _register_download_token(dual_token, str(dual_path), expires_at)
 
-                job["outputs"] = {
+                run["outputs"] = {
                     "mono": {
                         "path": str(mono_path),
                         "token": mono_token,
@@ -372,22 +627,48 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
                         "expires_at": expires_at,
                     },
                 }
+                run["status"] = "succeeded"
+                run["error"] = None
+                run["finished_at"] = time.time()
                 job["status"] = "succeeded"
                 job["error"] = None
-                logger.info("Job %s finished", job_id)
+                logger.info("Job %s run %s (v%s) finished", job_id, run_id, version)
             except Exception as exc:  # noqa: BLE001 - report any failure to client
+                run["status"] = "failed"
+                run["error"] = f"{type(exc).__name__}: {exc}"
+                run["finished_at"] = time.time()
                 job["status"] = "failed"
-                job["error"] = f"{type(exc).__name__}: {exc}"
-                job["traceback"] = traceback.format_exc()
-                logger.exception("Job %s failed", job_id)
+                job["error"] = run["error"]
+                # NOTE: previous successful versions and their links are kept.
+                logger.exception("Job %s run %s failed", job_id, run_id)
             finally:
                 _persist_job(job)
-                _job_tasks.pop(job_id, None)
+                _job_tasks.pop(run_id, None)
 
-    def _submit(job: dict) -> asyncio.Task:
-        task = asyncio.create_task(_run_translation_job(job["job_id"]))
-        _job_tasks[job["job_id"]] = task
+    def _submit(job: dict, run: dict) -> asyncio.Task:
+        task = asyncio.create_task(
+            _run_translation_job(job["job_id"], run["run_id"])
+        )
+        _job_tasks[run["run_id"]] = task
         return task
+
+    def _start_run(job: dict) -> dict:
+        version = job.get("next_version", 1)
+        job["next_version"] = version + 1
+        run = {
+            "run_id": secrets.token_urlsafe(8),
+            "version": version,
+            "status": "queued",
+            "started_at": time.time(),
+            "finished_at": None,
+            "error": None,
+            "outputs": {},
+        }
+        _runs(job).append(run)
+        job["status"] = "queued"
+        job["error"] = None
+        _persist_job(job)
+        return run
 
     # ------------------------------------------------------------------ #
     # Upload / download HTTP routes
@@ -410,7 +691,8 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
 
         The uploaded file is **not consumed** by `translate_pdf`: it is copied
         into the translation job, so the same uploaded file can be reused to
-        retry or submit additional translation jobs.
+        retry or submit additional translation jobs. Use `list_uploads` /
+        `delete_upload` to manage uploaded files.
 
         Args:
             `filename`: Name under which the uploaded file will be saved.
@@ -480,12 +762,11 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         if entry is None:
             return JSONResponse({"error": "Invalid or expired token"}, status_code=404)
         if time.time() > entry["expires_at"]:
-            _download_tokens.pop(token, None)
+            # Keep the entry so a status refresh can revive the same link.
             return JSONResponse({"error": "Token has expired"}, status_code=410)
 
         filepath = entry["path"]
         if not os.path.isfile(filepath):
-            _download_tokens.pop(token, None)
             return JSONResponse({"error": "File not found"}, status_code=404)
 
         filename = os.path.basename(filepath)
@@ -498,6 +779,8 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         job = _jobs.get(job_id)
         if job is None:
             return JSONResponse({"error": "Unknown job_id"}, status_code=404)
+        if _refresh_links(job):
+            _persist_job(job)
         return JSONResponse(_job_to_json(job, _base_url_from_request(request)))
 
     @mcp.custom_route("/jobs", methods=["GET"])
@@ -529,21 +812,21 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         job instead of blocking until it finishes. Use the returned `job_id`
         with `get_translation_status` to poll for progress and to obtain the
         download links. This means the download links can still be retrieved
-        even if the client stops waiting, and the same request can be retried
-        without re-uploading the PDF (the uploaded file is copied, not consumed).
+        even if the client stops waiting.
 
+        Re-running never destroys previous results. Each run gets its own
+        version (`v1`, `v2`, ...) and its own output files and links. If a
+        re-run is requested with `force=True`, the previous successful version
+        and its download links stay valid, both while the new run is in progress
+        and if the new run fails. `get_translation_status` always returns the
+        newest *successful* version's links, plus the version history.
+
+        The uploaded source file is copied, not consumed, so it can be reused.
         Submitting the same file with the same language pair and service is
         idempotent: the existing job_id is returned instead of starting a
-        duplicate job. Pass `force=True` to run it again anyway (e.g. to
-        regenerate files or after a failed job).
+        duplicate job (pass `force=True` to add a new version).
 
-        If you prefer a single blocking call, set `wait_seconds` to the maximum
-        number of seconds you are willing to wait. If the job is not finished by
-        then, the job_id is still returned and you can poll later.
-
-        Outputs: a translation-only PDF and a bilingual comparison PDF.
-        Download links are valid for 24 hours by default; after expiration a new
-        job (or a fresh link) must be produced.
+        Outputs per version: a translation-only PDF and a bilingual PDF.
 
         Note: If you are a remote client and the PDF file you need to translate is
         local to your machine, first use the `get_upload_url` tool to upload the
@@ -561,8 +844,8 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
             `wait_seconds`: Optionally block up to this many seconds waiting for
                           completion before returning (default 0 = return
                           immediately).
-            `force`: Re-run even if an identical job already exists
-                   (default False).
+            `force`: Add a new version/run even if an identical job already
+                   finished (default False).
         """
         if wait_seconds:
             wait_seconds = max(0, min(int(wait_seconds), 600))
@@ -581,6 +864,7 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
                 raise ValueError(f"Unsupported URL scheme: {parsed.scheme}")
             source = "url"
             source_path = None
+            source_upload = None
             fingerprint = hashlib.sha256(pdf_link.encode("utf-8")).hexdigest()
         else:
             upload_path = UPLOAD_DIR / pdf_filename
@@ -591,43 +875,74 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
                 )
             source = "upload"
             source_path = str(upload_path)
+            source_upload = pdf_filename
             fingerprint = _hash_file(upload_path)
 
         job_id = _make_job_id(fingerprint, lang_in, lang_out, service)
         base_url = None if server_mode == "stdio" else _base_url_from_ctx(ctx)
 
-        # -------------------------------------------------------------- #
-        # Reuse an existing job when possible (idempotent / recoverable).
-        # -------------------------------------------------------------- #
         existing = _jobs.get(job_id)
         if existing is not None:
-            if existing.get("status") in ("queued", "running"):
+            latest = _latest_run(existing)
+            # Always refresh/register links before answering.
+            if _refresh_links(existing):
+                _persist_job(existing)
+
+            if latest is not None and latest.get("status") in ("queued", "running"):
                 return (
                     _format_job_result(existing, base_url)
                     + "\n\nThis identical translation is already in progress; "
-                    "not starting a duplicate job."
+                    "not starting a duplicate run."
                 )
-            if existing.get("status") == "succeeded" and not force:
-                outputs = existing.get("outputs") or {}
-                files_ok = all(
-                    out and os.path.isfile(out.get("path", ""))
-                    for out in outputs.values()
-                )
-                if files_ok:
+
+            if not force:
+                if latest is not None and latest.get("status") == "succeeded":
                     return (
                         _format_job_result(existing, base_url)
                         + "\n\nThis identical translation already exists; "
-                        "returning the existing job. Pass `force=True` to re-run."
+                        "returning the existing job. Pass `force=True` to add a "
+                        "new version."
+                    )
+                if (
+                    latest is not None
+                    and latest.get("status") == "failed"
+                    and _latest_success(existing) is not None
+                ):
+                    return (
+                        _format_job_result(existing, base_url)
+                        + "\n\nThe latest run failed, but a previous successful "
+                        "version is still available above (its links stay valid). "
+                        "Pass `force=True` to retry."
                     )
 
+            # Refresh the source fields so a re-run uses the current upload/link.
+            existing.update(
+                {
+                    "pdf_filename": pdf_filename,
+                    "lang_in": lang_in,
+                    "lang_out": lang_out,
+                    "service": service,
+                    "source": source,
+                    "source_path": source_path,
+                    "source_upload": source_upload,
+                    "pdf_link": pdf_link,
+                    "fingerprint": fingerprint,
+                }
+            )
+            run = _start_run(existing)
+            task = _submit(existing, run)
+            if wait_seconds:
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=wait_seconds)
+                except asyncio.TimeoutError:
+                    pass
+            return _format_job_result(existing, base_url)
+
         # -------------------------------------------------------------- #
-        # Create (or reset) the job and launch the background task.
+        # Brand new job.
         # -------------------------------------------------------------- #
         job_dir = _job_dir(job_id)
-        if job_dir.exists():
-            shutil.rmtree(job_dir, ignore_errors=True)
         job_dir.mkdir(parents=True, exist_ok=True)
-
         now = time.time()
         job = {
             "job_id": job_id,
@@ -640,16 +955,17 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
             "service": service,
             "source": source,
             "source_path": source_path,
+            "source_upload": source_upload,
             "pdf_link": pdf_link,
             "fingerprint": fingerprint,
             "job_dir": str(job_dir),
             "error": None,
-            "outputs": {},
+            "next_version": 1,
+            "runs": [],
         }
         _jobs[job_id] = job
-        _persist_job(job)
-
-        task = _submit(job)
+        run = _start_run(job)
+        task = _submit(job, run)
 
         if wait_seconds:
             try:
@@ -664,10 +980,18 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         job_id: str,
         ctx: Context,
         wait_seconds: int = 0,
+        version: int = None,
+        include_history: bool = True,
     ) -> str:
         """
-        Query the status of a translation started by `translate_pdf` and get the
-        download links once it is done.
+        Query the status of a translation started by `translate_pdf`, get the
+        download links, and see the version history.
+
+        By default it returns the newest **successful** version's links, so a
+        job always has usable results even while a newer re-run is in progress
+        or after a re-run failed. Pass `version` to fetch links for a specific
+        historical version. Links are revived/refreshed automatically while the
+        output files are still retained.
 
         Use this after `translate_pdf` returned a `job_id` but no result yet, or
         to recover a job whose original response was lost (for example because a
@@ -677,8 +1001,11 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         Args:
             `job_id`: The job id returned by `translate_pdf`.
             `wait_seconds`: Optionally block up to this many seconds, polling
-                          until the job finishes (default 0 = return the
+                          until the latest run finishes (default 0 = return the
                           current status immediately).
+            `version`: Show links/status for a specific version instead of the
+                     newest successful one (default None).
+            `include_history`: Include the per-version history (default True).
         """
         job = _jobs.get(job_id)
         if job is None:
@@ -695,7 +1022,12 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
             while job.get("status") in ("queued", "running") and time.time() < deadline:
                 await asyncio.sleep(min(2.0, max(0.05, deadline - time.time())))
 
-        return _format_job_result(job, base_url)
+        if _refresh_links(job):
+            _persist_job(job)
+
+        return _format_job_result(
+            job, base_url, version=version, include_history=include_history
+        )
 
     @mcp.tool()
     async def list_translations(ctx: Context, limit: int = 10) -> str:
@@ -717,12 +1049,77 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         return _format_job_list(jobs)
 
     @mcp.tool()
-    async def delete_translation(job_id: str, ctx: Context) -> str:
+    async def list_uploads(ctx: Context) -> str:
         """
-        Delete a translation job and its stored files.
+        List PDF files currently stored in the server's upload directory,
+        including their size, age and the jobs that reference them.
+
+        Uploaded files are kept after translation (so jobs can be re-run), so use
+        this together with `delete_upload` / `cleanup_uploads` to manage disk
+        usage.
+        """
+        return _format_uploads()
+
+    @mcp.tool()
+    async def delete_upload(filename: str, ctx: Context) -> str:
+        """
+        Delete a single uploaded source file from the server.
+
+        Refused while a job currently using it is running. Existing finished
+        jobs keep their results; only future re-runs of those jobs would need the
+        file to be uploaded again.
+
+        Args:
+            `filename`: The uploaded file name (as shown by `list_uploads`).
+        """
+        filename = Path(filename).name
+        if not filename:
+            return "Invalid filename."
+        path = UPLOAD_DIR / filename
+        if not path.is_file():
+            return f"No uploaded file named {filename!r}."
+
+        for job in _jobs_using_upload(filename):
+            latest = _latest_run(job)
+            if latest and latest.get("status") in ("queued", "running"):
+                return (
+                    f"Refusing to delete {filename!r}: it is in use by running "
+                    f"job {job['job_id']}."
+                )
+        path.unlink()
+        return f"Deleted uploaded file {filename!r}."
+
+    @mcp.tool()
+    async def cleanup_uploads(ctx: Context, older_than_seconds: int = 86400) -> str:
+        """
+        Delete uploaded source files older than the given age.
+
+        Args:
+            `older_than_seconds`: Age threshold in seconds (default 86400 = 1
+                                day, minimum 60).
+        """
+        older_than_seconds = max(60, int(older_than_seconds))
+        removed = _cleanup_uploads(older_than_seconds)
+        if not removed:
+            return "No uploaded files matched the cleanup threshold."
+        return "Deleted uploaded files:\n" + "\n".join(f"- {n}" for n in removed)
+
+    @mcp.tool()
+    async def delete_translation(
+        job_id: str,
+        ctx: Context,
+        delete_upload: bool = False,
+    ) -> str:
+        """
+        Delete a translation job, all of its versions and their stored files.
+
+        This invalidates all download links for the job.
 
         Args:
             `job_id`: The job id returned by `translate_pdf` / `list_translations`.
+            `delete_upload`: Also delete the uploaded source file, if this job
+                           used one and no other running job needs it
+                           (default False).
         """
         job = _jobs.get(job_id)
         if job is None:
@@ -730,12 +1127,27 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         if job.get("status") == "running":
             return f"Job {job_id} is still running; cannot delete it yet."
 
-        for out in (job.get("outputs") or {}).values():
-            if out:
-                _download_tokens.pop(out.get("token", ""), None)
+        _drop_job_tokens(job)
         shutil.rmtree(_job_dir(job_id), ignore_errors=True)
         _jobs.pop(job_id, None)
-        return f"Deleted job {job_id}."
+
+        extra = ""
+        upload = job.get("source_upload")
+        if delete_upload and upload:
+            still_used = any(
+                j["job_id"] != job_id for j in _jobs_using_upload(upload)
+            )
+            if still_used:
+                extra = (
+                    f" Uploaded file {upload!r} was kept because another job "
+                    f"references it."
+                )
+            else:
+                with contextlib.suppress(OSError):
+                    (UPLOAD_DIR / upload).unlink()
+                extra = f" Also deleted uploaded file {upload!r}."
+
+        return f"Deleted job {job_id} and all its versions.{extra}"
 
     return mcp
 
