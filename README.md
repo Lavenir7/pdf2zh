@@ -12,6 +12,14 @@
 
 ```txt
 docker/pdf2zh/
+├── data
+│   ├── cache
+│   │   ├── mcp
+│   │   └── web
+│   ├── config
+│   │   └── web
+│   ├── mcp
+│   └── web
 ├── compose.yaml
 ├── runtime.env
 └── mcp.env
@@ -20,8 +28,13 @@ docker/pdf2zh/
 - 部署
 
 ```sh
-# 创建 compose.yaml runtime.env mcp.env
-# 修改两个 env 文件
+# 准备
+mkdir -p ~/docker/pdf2zh
+cd ~/docker/pdf2zh
+vim compose.yaml runtime.env mcp.env # 注意修改两个 env 文件
+mkdir -p data/{cache/{mcp,web},config/web,mcp,web}
+
+# 创建
 docker compose up -d
 ```
 
