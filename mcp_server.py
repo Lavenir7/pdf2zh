@@ -26,11 +26,13 @@ from pdf2zh.doclayout import ModelInstance
 logger = logging.getLogger("pdf2zh.mcp")
 
 FILES_DIR = Path("/home/revc/programs/pdf2zh/pdf2zh_mcp_files")
-UPLOAD_DIR = Path("/home/revc/programs/pdf2zh/pdf2zh_mcp_files/.tempfiles")
+FILES_DIR = Path(os.getenv("PDF2ZH_MCP_FILES_DIR", "/data/mcp")).expanduser().resolve()
+UPLOAD_DIR = FILES_DIR / ".tempfiles"
 JOBS_DIR = FILES_DIR / ".jobs"
 
 # Fallback public host advertised when the server binds to a wildcard address.
-DEFAULT_PUBLIC_HOST = "39.105.106.202"
+PUBLIC_BASE_URL = os.getenv("PDF2ZH_PUBLIC_BASE_URL", "").strip().rstrip("/")
+DEFAULT_PUBLIC_HOST = os.getenv("PDF2ZH_PUBLIC_HOST", "127.0.0.1")
 
 _upload_tokens: dict[str, dict] = {}
 UPLOAD_TOKEN_EXPIRY_SECONDS = 60 * 2
@@ -334,6 +336,9 @@ def _jobs_using_upload(filename: str) -> list[dict]:
 # URL helpers
 # --------------------------------------------------------------------------- #
 def _base_url_from_ctx(ctx: Context) -> str:
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
+
     host = ctx.fastmcp.settings.host
     if host in ("0.0.0.0", "::", ""):
         host = DEFAULT_PUBLIC_HOST
@@ -342,6 +347,8 @@ def _base_url_from_ctx(ctx: Context) -> str:
 
 
 def _base_url_from_request(request: Request) -> str:
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
     host = request.url.hostname or "127.0.0.1"
     if host in ("0.0.0.0", "::"):
         host = DEFAULT_PUBLIC_HOST
