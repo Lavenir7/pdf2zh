@@ -11,6 +11,8 @@ import secrets
 import shutil
 import time
 import traceback
+import tempfile
+from starlette.concurrency import run_in_threadpool
 from pathlib import Path
 from urllib.request import urlopen, Request as URLRequest
 from urllib.parse import urlparse
@@ -36,7 +38,7 @@ DEFAULT_PUBLIC_HOST = os.getenv("PDF2ZH_PUBLIC_HOST", "127.0.0.1")
 
 _upload_tokens: dict[str, dict] = {}
 UPLOAD_TOKEN_EXPIRY_SECONDS = 60 * 2
-MAX_UPLOAD_SIZE_MB = 100
+MAX_UPLOAD_SIZE_MB = int(os.getenv("PDF2ZH_MAX_UPLOAD_SIZE_MB", "100"))
 
 _download_tokens: dict[str, dict] = {}
 DOWNLOAD_TOKEN_EXPIRY_SECONDS = 60 * 60 * 24
@@ -744,23 +746,81 @@ def create_mcp_app(server_mode: str = "stdio") -> FastMCP:
         if time.time() > entry["expires_at"]:
             return JSONResponse({"error": "Token has expired"}, status_code=410)
 
-        body = await request.body()
         max_bytes = MAX_UPLOAD_SIZE_MB * 1024 * 1024
-        if len(body) > max_bytes:
-            return JSONResponse(
-                {"error": f"File too large, max {MAX_UPLOAD_SIZE_MB} MB"},
-                status_code=413,
-            )
+
+        # 提前检查请求声明的文件大小
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared_size = int(content_length)
+                if declared_size < 0:
+                    raise ValueError
+            except ValueError:
+                return JSONResponse(
+                    {"error": "Invalid Content-Length"},
+                    status_code=400,
+                )
+
+            if declared_size > max_bytes:
+                return JSONResponse(
+                    {"error": f"File too large, max {MAX_UPLOAD_SIZE_MB} MB"},
+                    status_code=413,
+                )
 
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         dest = UPLOAD_DIR / entry["filename"]
-        dest.write_bytes(body)
-        return JSONResponse({
-            "ok": True,
-            "saved_as": entry["filename"],
-            "size": len(body),
-            "note": "This file is retained and can be reused by translate_pdf.",
-        })
+
+        total_size = 0
+        tmp_path = None
+
+        try:
+            # 创建临时文件，避免上传中断产生不完整的 PDF
+            with tempfile.NamedTemporaryFile(
+                dir=FILES_DIR,
+                prefix=".upload-",
+                suffix=".part",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+
+                # 流式接收，分块写入磁盘
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+
+                    total_size += len(chunk)
+
+                    # 再次检查实际接收的文件大小
+                    if total_size > max_bytes:
+                        return JSONResponse(
+                            {"error": f"File too large, max {MAX_UPLOAD_SIZE_MB} MB"},
+                            status_code=413,
+                        )
+
+                    await run_in_threadpool(tmp.write, chunk)
+
+            if total_size == 0:
+                return JSONResponse(
+                    {"error": "Empty file"},
+                    status_code=400,
+                )
+
+            # 上传完成后，原子替换为正式文件
+            os.replace(tmp_path, dest)
+            tmp_path = None
+
+            return JSONResponse({
+                "ok": True,
+                "saved_as": entry["filename"],
+                "size": total_size,
+                "note": "This file is retained and can be reused by translate_pdf.",
+            })
+
+        finally:
+            # 上传失败、中断或超过大小限制时清理临时文件
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
 
     @mcp.custom_route("/download/{token}", methods=["GET"])
     async def handle_download(request: Request) -> Response:
