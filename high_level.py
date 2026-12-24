@@ -162,6 +162,10 @@ def translate_patch(
             doc_zh[page.pageno].set_contents(page.page_xref)
             interpreter.process_page(page)
 
+            # 当前页面处理完成，释放布局矩阵
+            layout.pop(page.pageno, None)
+            del box
+
     device.close()
     return obj_patch
 
